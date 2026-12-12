@@ -25,16 +25,29 @@ PATTERNS: list[tuple[str, str, int]] = [
     (
         "TOKEN",
         r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16}|"
-        r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,})\b",
+        r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{30,}|"
+        # Paystack and Stripe keys (sk_live_, pk_test_, ...), Flutterwave keys.
+        r"(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|"
+        r"FLW(?:SECK|PUBK)(?:_TEST)?-[A-Za-z0-9]{10,}(?:-X)?)\b",
         0,
     ),
+    # HTTP bearer tokens: "Authorization: Bearer <token>".
+    ("TOKEN", r"(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{16,})", 1),
     (
         "PASSWORD",
-        r"(?i)\b(?:password|passwd|pwd|api[_ -]?key|secret|access[_ -]?token|auth[_ -]?token)"
-        r"\s*[:=]\s*[\"']?([^\s\"',;]+)",
+        r"(?i)\b(?:password|passwd|pwd|passphrase|api[_ -]?key|(?:client[_ -]?)?secret|"
+        r"(?:access|auth|refresh|id)[_ -]?token|private[_ -]?key)"
+        # The optional quote lets JSON written inside a string match: {"password":"x"}.
+        r"[\"']?\s*[:=]\s*[\"']?([^\s\"',;}]+)",
         1,
     ),
-    ("EMAIL", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", 0),
+    # Starts only where a run of address characters starts, so a long run without "@"
+    # (such as "a.a.a.a...") is scanned once, not once per word boundary.
+    (
+        "EMAIL",
+        r"(?<![A-Za-z0-9._%+-])[._%+-]*\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b",
+        1,
+    ),
     # Nigerian BVN and NIN are 11 digits; only redact when the label is present.
     ("NATIONAL_ID", r"(?i)\b(?:bvn|nin|national id(?: number)?)\b\D{0,12}?(\d{11})(?!\d)", 1),
     (
@@ -81,33 +94,70 @@ def _spans(text: str, terms: Iterable[str]) -> list[tuple[int, int, str]]:
     return spans
 
 
-def redact(text: str, terms: Iterable[str] = ()) -> tuple[str, dict[str, str]]:
-    """Return (redacted text, {placeholder: original}). Same value, same placeholder."""
-    chosen: list[tuple[int, int, str]] = []
-    last = -1
-    for start, end, kind in sorted(_spans(text, terms), key=lambda x: (x[0], -x[1])):
-        if start >= last:
-            chosen.append((start, end, kind))
-            last = end
-    mapping: dict[str, str] = {}
-    by_value: dict[tuple[str, str], str] = {}
-    counts: dict[str, int] = {}
-    pieces: list[str] = []
-    pos = 0
-    for start, end, kind in chosen:
-        value = text[start:end]
+# A placeholder this module could have written, such as [EMAIL_001].
+PLACEHOLDER = re.compile(r"\[[A-Z][A-Z_]*_\d{3,}\]")
+
+
+class Redactor:
+    """One redaction context shared by many strings.
+
+    The same value keeps one placeholder everywhere it appears and different values get
+    different placeholders. Placeholders already present in the input (text that was
+    redacted earlier) are reserved, so new ones take the next free number instead.
+    """
+
+    def __init__(self, terms: Iterable[str] = (), reserved: Iterable[str] = ()) -> None:
+        self.terms = list(terms)
+        _spans("", self.terms)  # validate the terms once, up front
+        self.mapping: dict[str, str] = {}
+        self._by_value: dict[tuple[str, str], str] = {}
+        self._counts: dict[str, int] = {}
+        self._reserved = set(reserved)
+
+    def reserve(self, text: str) -> None:
+        """Mark every placeholder that already appears in `text` as taken."""
+        self._reserved.update(PLACEHOLDER.findall(text))
+
+    def placeholder(self, kind: str, value: str) -> str:
         key = (kind, value)
-        if key not in by_value:
-            counts[kind] = counts.get(kind, 0) + 1
-            placeholder = f"[{kind}_{counts[kind]:03d}]"
-            if placeholder in text:
-                raise InputError("Input already contains a generated placeholder; use fresh text")
-            by_value[key] = placeholder
-            mapping[placeholder] = value
-        pieces.extend([text[pos:start], by_value[key]])
-        pos = end
-    pieces.append(text[pos:])
-    return "".join(pieces), mapping
+        if key not in self._by_value:
+            while True:
+                self._counts[kind] = self._counts.get(kind, 0) + 1
+                candidate = f"[{kind}_{self._counts[kind]:03d}]"
+                if candidate not in self._reserved:
+                    break
+            self._reserved.add(candidate)
+            self._by_value[key] = candidate
+            self.mapping[candidate] = value
+        return self._by_value[key]
+
+    def text(self, text: str) -> str:
+        chosen: list[tuple[int, int, str]] = []
+        last = -1
+        for start, end, kind in sorted(_spans(text, self.terms), key=lambda x: (x[0], -x[1])):
+            if start >= last:
+                chosen.append((start, end, kind))
+                last = end
+        pieces: list[str] = []
+        pos = 0
+        for start, end, kind in chosen:
+            pieces.extend([text[pos:start], self.placeholder(kind, text[start:end])])
+            pos = end
+        pieces.append(text[pos:])
+        return "".join(pieces)
+
+
+def redact(text: str, terms: Iterable[str] = ()) -> tuple[str, dict[str, str]]:
+    """Return (redacted text, {placeholder: original}). Same value, same placeholder.
+
+    Refuses text that already contains a placeholder it would generate, because `restore`
+    could not tell the two apart. One-way uses (such as traces) use `Redactor` instead.
+    """
+    redactor = Redactor(terms)
+    out = redactor.text(text)
+    if any(placeholder in text for placeholder in redactor.mapping):
+        raise InputError("Input already contains a generated placeholder; use fresh text")
+    return out, redactor.mapping
 
 
 def restore(text: str, mapping: dict[str, str]) -> str:
