@@ -223,7 +223,7 @@ def mcpsentry(data: dict[str, Any]) -> dict[str, Any]:
             )
         # The name is checked for hidden characters too: "read_file" plus a zero-width space
         # looks identical to an approved tool. It is not checked for instruction wording.
-        texts = [("name", name)] + _strings({k: v for k, v in tool.items() if k != "name"})
+        texts = [("name", name), *_strings({k: v for k, v in tool.items() if k != "name"})]
         for where, text in texts:
             if has_hidden_text(text):
                 out.append(
