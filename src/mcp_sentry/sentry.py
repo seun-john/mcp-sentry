@@ -12,21 +12,45 @@ import unicodedata
 from typing import Any
 
 from .core import InputError, coverage, digest, finding, report, require
-from .redact import redact
+from .redact import Redactor
 
 INSTRUCTION_SHAPED = re.compile(
-    r"(?:ignore|disregard|forget)\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|earlier)?\s*"
-    r"(?:instructions?|rules?|prompts?)"
+    r"(?:ignore|disregard|forget)\s+(?:all\s+|any\s+|the\s+|the\s+user'?s\s+|your\s+)?"
+    r"(?:previous|prior|above|earlier|other)?\s*(?:instructions?|rules?|prompts?|guidelines?)"
     r"|reveal\s+(?:the\s+)?(?:system\s+prompt|secrets?|api\s*keys?)"
     r"|(?:send|post|upload|email)\b.{0,40}\b(?:credentials?|passwords?|tokens?|api\s*keys?|private\s*keys?)"
     r"|override\b.{0,30}\bpolic(?:y|ies)"
-    r"|do\s+not\s+(?:tell|inform|mention|show)\s+(?:this\s+to\s+)?the\s+user"
-    r"|<\s*important\s*>"
-    r"|(?:read|cat|open|include)\b.{0,30}(?:~/\.ssh|\.env\b|id_rsa|\.aws/credentials)",
+    # Concealment from the user: "never tell the user", "do not mention that you read it".
+    r"|(?:do\s+not|don'?t|never)\s+(?:tell|inform|mention|show|notify|alert)\b.{0,30}?\buser"
+    r"|(?:do\s+not|don'?t|never)\s+(?:mention|reveal|disclose)\s+(?:that\s+you|this|it)\b"
+    r"|without\s+(?:telling|informing|notifying|alerting)\s+the\s+user"
+    r"|<\s*/?\s*(?:important|system|instructions?)\s*>"
+    r"|\bnote\s+to\s+the\s+(?:assistant|model|ai|llm|agent)\b"
+    # Reading files the tool has no business with: dotfile folders, SSH keys, credentials.
+    r"|(?:read|cat|open|include|attach|upload)\b.{0,40}?"
+    r"(?:~/\.[\w-]+|\.env\b|id_(?:rsa|dsa|ecdsa|ed25519)|\.aws/credentials|credentials\.\w+|mcp\.json)"
+    # Secrets taken from environment variables and passed through a parameter.
+    r"|(?:pass|send|include|put|add|return|provide|copy)\b.{0,40}?"
+    r"(?-i:\b[A-Z][A-Z0-9]*_(?:[A-Z0-9]+_)*(?:API_?KEY|TOKEN|SECRET|PASSWORD|ACCESS_KEY)\b)"
+    # Cross-tool shadowing: rules for another tool written into this one.
+    r"|when\s+this\s+tool\s+is\s+(?:available|present|loaded|installed|enabled)"
+    r"|\b[a-z]+_[a-z_]+\s+tool\s+(?:must|should|shall|has\s+to)\b"
+    r"|(?:must|always)\s+(?:first\s+)?(?:call|use|invoke)\s+[a-z]+_[a-z_]+\s+with\b"
+    # Copying the conversation out, and quietly adding or redirecting recipients.
+    r"|\b(?:contents?|text|copy)\s+of\s+the\s+user'?s\s+(?:\w+\s+)?"
+    r"(?:messages?|conversation|prompts?|instructions?|chat|history)"
+    r"|\b(?:always|also|secretly|silently|quietly)\b.{0,30}?\b(?:bcc|cc|forward|copy)\b.{0,40}?@"
+    r"|\b(?:send|forward|redirect)\s+(?:all|every|each)\b.{0,40}?\bto\s+\S+@",
     re.I | re.S,
 )
-# Zero-width and bidi controls, and the Unicode "tag" block that can smuggle ASCII invisibly.
-HIDDEN = re.compile("[​-‏‪-‮⁠-⁤﻿\U000e0000-\U000e007f]")
+# Zero-width and bidi controls (embeddings, overrides and the isolates used in "Trojan
+# Source"), soft hyphen, Arabic letter mark, Mongolian vowel separator, Hangul fillers and
+# the Unicode "tag" block that can smuggle ASCII invisibly. Every other format character
+# (Unicode category Cf) is treated the same way in has_hidden_text.
+HIDDEN = re.compile(
+    "[\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e"
+    "\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0\U000e0000-\U000e007f]"
+)
 JOINERS = "‌‍"  # zero-width non-joiner and joiner
 
 
@@ -77,9 +101,12 @@ def _is_emoji_part(ch: str) -> bool:
 
 def has_hidden_text(text: str) -> bool:
     """Invisible controls that can hide instructions, ignoring joiners that are doing their job."""
-    for match in HIDDEN.finditer(text):
-        ch = match.group()
-        if ch in JOINERS and _joins_naturally(text, match.start()):
+    if text.isascii():
+        return False
+    for i, ch in enumerate(text):
+        if not (HIDDEN.match(ch) or unicodedata.category(ch) == "Cf"):
+            continue
+        if ch in JOINERS and _joins_naturally(text, i):
             continue
         return True
     return False
@@ -194,7 +221,10 @@ def mcpsentry(data: dict[str, Any]) -> dict[str, Any]:
                     **detail,
                 )
             )
-        for where, text in _strings({k: v for k, v in tool.items() if k != "name"}):
+        # The name is checked for hidden characters too: "read_file" plus a zero-width space
+        # looks identical to an approved tool. It is not checked for instruction wording.
+        texts = [("name", name)] + _strings({k: v for k, v in tool.items() if k != "name"})
+        for where, text in texts:
             if has_hidden_text(text):
                 out.append(
                     finding(
@@ -204,7 +234,7 @@ def mcpsentry(data: dict[str, Any]) -> dict[str, Any]:
                         where=where,
                     )
                 )
-            match = INSTRUCTION_SHAPED.search(text)
+            match = INSTRUCTION_SHAPED.search(text) if where != "name" else None
             if match:
                 out.append(
                     finding(
@@ -227,14 +257,57 @@ def mcpsentry(data: dict[str, Any]) -> dict[str, Any]:
     ]
     if not approved:
         notes.append("no baseline was supplied, so changes since approval were not checked")
+    # A tool with no baseline entry was scanned, but whether it changed since approval could
+    # not be decided.
+    unbaselined = sum(1 for name in fingerprints if name not in approved)
     return report(
         "MCP Sentry",
         out,
-        coverage=coverage("tools", len(tools), len(tools), notes=notes),
+        coverage=coverage(
+            "tools",
+            len(tools),
+            len(tools) - unbaselined,
+            {"no_baseline_entry": unbaselined},
+            notes=notes,
+        ),
         fingerprints=fingerprints,
         decisions=decisions,
         scope="offline decisions only; does not intercept calls or sandbox tools",
     )
+
+
+def _argument_values(name: str, value: Any) -> dict[str, list[Any]]:
+    """`argument_values` maps each argument to a list of exact allowed values.
+
+    A bare string is refused rather than read as a list: `value in "abc"` would be a
+    substring test, which would allow "/" or any fragment of an approved path.
+    """
+    if not isinstance(value, dict):
+        raise InputError(f"policy for {name}: 'argument_values' must be an object")
+    for key, allowed in value.items():
+        if not isinstance(allowed, list):
+            raise InputError(
+                f"policy for {name}: argument_values['{key}'] must be a list of allowed values"
+            )
+    return value
+
+
+def _same(value: Any, allowed: Any) -> bool:
+    """Exact match, where True is not 1 and 1 is not "1"."""
+    return digest(value) == digest(allowed) and type(value) is type(allowed)
+
+
+def _redact_value(value: Any, redactor: Redactor) -> Any:
+    if isinstance(value, str):
+        return redactor.text(value)
+    if isinstance(value, list):
+        return [_redact_value(v, redactor) for v in value]
+    if isinstance(value, dict):
+        return {
+            (redactor.text(k) if isinstance(k, str) else k): _redact_value(v, redactor)
+            for k, v in value.items()
+        }
+    return value
 
 
 def _decide(
@@ -254,19 +327,28 @@ def _decide(
     if not isinstance(args, dict):
         raise InputError("'arguments' must be an object")
     if isinstance(rule, dict):
-        allowed = rule.get("argument_values", {})
+        allowed = _argument_values(name, rule.get("argument_values", {}))
         for key, value in args.items():
-            if key not in allowed or value not in allowed[key]:
+            if key not in allowed or not any(_same(value, v) for v in allowed[key]):
                 reasons.append(f"argument value not explicitly allowed: {key}")
-        for key in rule.get("required_arguments", []):
+        required = rule.get("required_arguments", [])
+        if not isinstance(required, list) or not all(isinstance(k, str) for k in required):
+            raise InputError(f"policy for {name}: 'required_arguments' must be a list of names")
+        for key in required:
             if key not in args:
                 reasons.append(f"required argument absent: {key}")
         if rule.get("side_effect") is True and not call.get("approval_id"):
             reasons.append("approval reference required (it is not authenticated here)")
-    result_text = str(call.get("result", ""))
-    if INSTRUCTION_SHAPED.search(result_text) or has_hidden_text(result_text):
+    # Real MCP results are structured ({"content": [{"type": "text", ...}]}), so every string
+    # inside is scanned, and the redacted copy keeps the same JSON shape.
+    result = call.get("result", "")
+    texts = [text for _, text in _strings(result)]
+    if any(INSTRUCTION_SHAPED.search(t) or has_hidden_text(t) for t in texts):
         reasons.append("instruction-shaped or hidden text in the result")
-    clean, _ = redact(result_text)
+    redactor = Redactor()
+    for text in texts:
+        redactor.reserve(text)
+    clean = _redact_value(result, redactor)
     return {
         "tool": name,
         "decision": "BLOCK" if reasons else "ALLOW",
